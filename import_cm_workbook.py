@@ -109,12 +109,28 @@ def _is_ut(path):
 def _is_input(path):
     try:
         from openpyxl import load_workbook as _l
-        return bool(set(_l(path, read_only=True).sheetnames) & set(AI.SCHEMAS))
+        return bool(set(_l(path, read_only=True).sheetnames) & set(AI.ALL_SCHEMAS))
     except Exception: return False
 INPUT_FILES = [f for f in VESSEL_FILES if _is_input(f) and not _is_ut(f)]
 VESSEL_FILES = [f for f in VESSEL_FILES if f not in INPUT_FILES]
 UT_FILES = [f for f in VESSEL_FILES if _is_ut(f)]
 VESSEL_FILES = [f for f in VESSEL_FILES if f not in UT_FILES]
+# ---- Optional: AHIM records input (sheet Records_Input, optional New_Assets) and raw Pronto WO exports
+def _sheets(path):
+    try:
+        from openpyxl import load_workbook as _l
+        return _l(path, read_only=True).sheetnames
+    except Exception: return []
+def _is_pronto(path):
+    try:
+        h = [re.sub(r'\s+', ' ', str(x)).strip() for x in pd.read_excel(path, nrows=0).columns]
+        return 'Work Order' in h and 'Plant Item' in h and 'Work Type' in h
+    except Exception: return False
+REC_FILES = [f for f in VESSEL_FILES if 'Records_Input' in _sheets(f)]
+VESSEL_FILES = [f for f in VESSEL_FILES if f not in REC_FILES]
+PRONTO_FILES = [f for f in VESSEL_FILES if 'Vessel Register' not in _sheets(f) and _is_pronto(f)]
+VESSEL_FILES = [f for f in VESSEL_FILES if f not in PRONTO_FILES]
+PRONTO_FILES += [a for a in sys.argv[3:] if a.lower().endswith('.ods') and _is_pronto(a)]
 CAT2TECH = {'Thickness': 'Ultrasonic thickness', 'Structural': 'Structural', 'Foundation': 'Structural'}
 for uf in UT_FILES:
     utk = pd.read_excel(uf, 'UT_Tanks'); utk = utk[utk['AHIM asset no.'].notna()]
@@ -154,6 +170,7 @@ for uf in UT_FILES:
     rv('Summary', 'UT register', f"{os.path.basename(uf)}: {utk['AHIM asset no.'].nunique()} tanks, {len(urd)} readings condensed to elevation bands, {len(ufd)} findings ({int((ufd['Status'].astype(str).str.lower()=='closed').sum())} closed)")
 
 RATING = {1: 'OK', 2: 'OK', 3: 'Alert', 4: 'Danger', 5: 'Danger'}
+LAST_VESSEL = {}   # tag -> (latest external inspection date, next due) from the vessel summaries
 for vf in VESSEL_FILES:
     try:
         vr = _hdr(vf, 'Vessel Register', 'Equipment Tag'); ar_ = _hdr(vf, 'Action Register', 'Action ID')
@@ -169,6 +186,8 @@ for vf in VESSEL_FILES:
         nv += 1
         nact = int((ar_['Equipment Tag'].astype(str).str.strip() == t).sum())
         nxt = D(r.get('Next Inspection Due'))
+        _li = D(r['Inspection Date'])
+        if nxt and (t not in LAST_VESSEL or _li > LAST_VESSEL[t][0]): LAST_VESSEL[t] = (_li, nxt)
         if t not in tags:
             code = code_from_tag(t); grp, sysloc = area_of(code); m = MASTER.get(t)
             crit = m[0] if m and m[0] else None
@@ -181,7 +200,7 @@ for vf in VESSEL_FILES:
         else:  # existing asset: add statutory due date and integrity techniques
             for i, a in enumerate(assets):
                 if a[0] == t:
-                    assets[i] = a[:10] + (' '.join(sorted(set(a[10].split()) | {'VI', 'TV', 'STR', 'ST_'})), 'Y', nxt.strftime('%Y-%m-%d') if nxt else a[12]) + a[13:]
+                    assets[i] = a[:10] + (' '.join(sorted(set(a[10].split()) | {'VI', 'TV', 'STR', 'ST_'})), 'Y', LAST_VESSEL[t][1].strftime('%Y-%m-%d') if t in LAST_VESSEL else a[12]) + a[13:]
         worst = r.get('Worst Rating'); worst = int(worst) if not pd.isna(worst) else 3
         VREC.append((D(r['Inspection Date']).strftime('%Y-%m-%d'), t, 'Statutory inspection', 'Tank & vessel', 'External visual inspection (overall)',
                      '', '', '', '', '', RATING.get(worst, 'Alert'),
@@ -204,6 +223,56 @@ for vf in VESSEL_FILES:
                      f"{S(r['Action ID'])}; report priority {S(r['Priority'])} (risk {S(r['Risk Score'])}), target {D(r['Target Date']):%d-%b-%Y}; {S(r['Defect Category'])}; {S(r['Damage Mechanism / Cause'])}; {S(r['Finding Basis'])}; {S(r['Discipline'])}" if D(r.get('Target Date')) else S(r['Action ID'])))
     rv('Summary', 'Vessel inspection file', f'{os.path.basename(vf)}: {nv} vessels, {na_} actions imported (source "Statutory inspection"). Next inspection due dates feed the statutory register.')
 
+# ---- Optional: AHIM records input files (IR surveys, CM Inspect checklists, other sources in AHIM record format)
+REC_COLS = ['Date', 'Pronto asset no.', 'Source (input)', 'Technique', 'Component / parameter', 'Value', 'Unit', 'Alert limit', 'Danger limit',
+            'Limit direction', 'Inspector status', 'Finding', 'Recommendation', 'Pronto WO no.', 'Record stage', 'Inspector', 'Date closed', 'Verified by', 'Remarks']
+for rf in REC_FILES:
+    na_ = nr_ = 0
+    if 'New_Assets' in _sheets(rf):
+        nas = _hdr(rf, 'New_Assets', 'Pronto asset no.'); nas = nas[nas['Pronto asset no.'].notna()]
+        for _, r in nas.iterrows():
+            t = S(r['Pronto asset no.'])
+            if not t or t in tags: continue
+            cc = S(r.get('Criticality')); crit = int(cc[1]) if re.match(r'^C[1-4]$', cc) else None
+            m = MASTER.get(t)
+            if m and m[0]: crit = m[0]
+            if crit is None:
+                crit = 2; rv('Criticality not assigned', t, 'New asset from records input: provisional C2 used, confirm')
+            grp = S(r.get('Area')) or area_of(code_from_tag(t))[0]; sysloc = S(r.get('System / location')) or area_of(code_from_tag(t))[1]
+            etype = S(r.get('Asset class')) or 'Unclassified'; types.add(etype)
+            assets.append((t, t, S(r.get('Description')) or t, grp, sysloc, etype, '', '', 'Duty', BASE[crit] + [1], S(r.get('Techniques')) or 'VI', 'N', '',
+                           S(r.get('Responsible')) or 'Mechanical', f'C{crit}'))
+            tags.append(t); na_ += 1
+            if S(r.get('Note')): rv('New asset (records input)', t, S(r.get('Note')))
+    rin = _hdr(rf, 'Records_Input', 'Pronto asset no.'); rin = rin[rin['Pronto asset no.'].notna()]
+    for i, r in rin.iterrows():
+        t = S(r['Pronto asset no.']); d0 = D(r['Date'])
+        if t not in tags: rv('Records input skipped', t, f'{os.path.basename(rf)} row {i + 6}: asset not in the register (add it to New_Assets)'); continue
+        if not d0: rv('Records input skipped', t, f'{os.path.basename(rf)} row {i + 6}: no valid date'); continue
+        num = lambda c: float(r[c]) if not pd.isna(r.get(c)) and str(r.get(c)).strip() != '' else ''
+        dc = D(r.get('Date closed'))
+        VREC.append((d0.strftime('%Y-%m-%d'), t, S(r['Source (input)']), S(r['Technique']), S(r['Component / parameter']), num('Value'), S(r.get('Unit')),
+                     num('Alert limit'), num('Danger limit'), S(r.get('Limit direction')), S(r.get('Inspector status')), S(r.get('Finding')),
+                     S(r.get('Recommendation')), S(r.get('Pronto WO no.')), S(r.get('Record stage')) or 'No action', S(r.get('Inspector')),
+                     dc.strftime('%Y-%m-%d') if dc else '', S(r.get('Verified by')), S(r.get('Remarks'))))
+        nr_ += 1
+        if t in tags:
+            src_t = {'Infrared': 'IR', 'Visual': 'VI'}.get(S(r['Technique']))
+            if src_t:
+                for k_, a_ in enumerate(assets):
+                    if a_[0] == t and src_t not in a_[10].split(): assets[k_] = a_[:10] + (' '.join(sorted(set(a_[10].split()) | {src_t})),) + a_[11:]
+    rv('Summary', 'Records input', f'{os.path.basename(rf)}: {nr_} records, {na_} new assets')
+
+# ---- Tag aliases (sheet Tag_Aliases in an AHIM_Records file): old tag -> corrected tag, applied to input sheets and previous edits
+ALIAS = {}
+for rf in REC_FILES:
+    if 'Tag_Aliases' in _sheets(rf):
+        ta = _hdr(rf, 'Tag_Aliases', 'Old tag')
+        for _, r in ta.iterrows():
+            o_, n_ = S(r.get('Old tag')), S(r.get('Corrected tag'))
+            if o_ and n_ and o_ != n_: ALIAS[o_] = n_
+if ALIAS: rv('Summary', 'Tag aliases', f'{len(ALIAS)} old tags mapped to corrected tags: ' + ', '.join(f'{a} -> {b}' for a, b in ALIAS.items()))
+
 # ---- Keep manual edits from the previous AHIM workbook (register corrections, manual sheets)
 OLD = {}
 OLDX = {}
@@ -224,7 +293,7 @@ if os.path.exists(OUT):
         _reg = pd.read_excel(OUT, 'Asset_Register', header=3)
         _reg = _reg[_reg['Pronto asset no.'].notna()]
         TK = {'Vibration':'VA','Lubrication / oil':'OA','Ultrasonics (airborne)':'US','Ultrasonic thickness':'UT','Infrared':'IR','Visual':'VI','Statutory':'ST_','Tank & vessel':'TV','Piping':'PI','Structural':'STR','Electrical':'EI','DG checks':'DG','Fleet inspection':'FI','Prestart':'PS'}
-        oldreg = {str(r['Pronto asset no.']).strip(): r for _, r in _reg.iterrows()}
+        oldreg = {ALIAS.get(str(r['Pronto asset no.']).strip(), str(r['Pronto asset no.']).strip()): r for _, r in _reg.iterrows()}
         for _k, _o in oldreg.items():
             OLDX[_k] = {h: (S(_o.get(h)) if not isinstance(_o.get(h), (int, float)) else (None if pd.isna(_o.get(h)) else _o.get(h))) for h, _ in AS.REG_EXTRA if h in _o}
         new = []
@@ -237,7 +306,8 @@ if os.path.exists(OUT):
             tk = set(a[10].split()) | {TK[t] for t in TK if t in o and S(o.get(t)).upper() == 'Y'}
             exp = D(o.get('Certificate expiry')); exp = exp.strftime('%Y-%m-%d') if exp else ''
             if a[12] and (not exp or a[12] > exp): exp = a[12]   # newer inspection due date wins
-            new.append((a[0], g('Site tag', a[1]), g('Description', a[2]), g('Area', a[3]), g('System / location', a[4]), g('Asset class', a[5]),
+            _st = g('Site tag', a[1]); _st = ALIAS.get(_st, _st)
+            new.append((a[0], _st, g('Description', a[2]), g('Area', a[3]), g('System / location', a[4]), g('Asset class', a[5]),
                         g('Manufacturer', ''), g('Model', ''), g('Operating mode', a[8]), fac, ' '.join(sorted(tk)), ('Y' if a[11] == 'Y' else g('Statutory cert. required', 'N')), exp,
                         g('Responsible', a[13]), a[14]))
             KEPT_ASSETS += 1
@@ -247,6 +317,59 @@ if os.path.exists(OUT):
     except Exception as e:
         rv('Summary', 'Manual edits kept', f'Could not read previous workbook ({e}); starting fresh')
 
+# ---- Master input workbook: asset master, statutory register, commentary, decisions, CM value, programme cost
+MX = AS.read_input_files(INPUT_FILES, AI.EXTRA_SCHEMAS) if INPUT_FILES else {}
+MONTHLY = AS.read_monthly(INPUT_FILES) if INPUT_FILES else {}
+for _n, _rows in MX.items():   # apply tag aliases to the first column (asset key) of every input sheet
+    for _r in _rows:
+        if _r and S(_r[0]) in ALIAS: _r[0] = ALIAS[S(_r[0])]
+if MONTHLY.get('Programme_Cost'): MX['Programme_Cost'] = MX.get('Programme_Cost', []) + MONTHLY.pop('Programme_Cost')
+for n, v in MONTHLY.items(): rv('Inputs', 'Monthly_Input', f'{n}: {len(v)} rows for {v[0][0]:%b %Y}')
+_ix = {a[0]: i for i, a in enumerate(assets)}
+_AC = [c for c, *_ in AI.EXTRA_SCHEMAS['Asset_Data'][2]]
+_g = lambda r, c: r[_AC.index(c)] if _AC.index(c) < len(r) else None
+_asset_set = {}   # asset-level values given in Asset_Data (they win over class values)
+for r in MX.get('Asset_Data', []):
+    t = S(r[0])
+    if t not in _ix: rv('Inputs', 'Asset_Data', f'{t}: not in the register (ignored)'); continue
+    a = assets[_ix[t]]; o = OLDX.setdefault(t, {})
+    for h in ('Strategy class', 'Service', 'Bottleneck (Y/N)', 'Replacement value (USD)', 'Install year', 'Design life (years)'):
+        v = _g(r, h)
+        if v not in (None, ''): o[h] = v; _asset_set.setdefault(t, set()).add(h)
+    cons, basis = _g(r, 'Consequence (1-5)'), S(_g(r, 'Consequence basis'))
+    dflt = AS.default_extras(a)[1]
+    if isinstance(cons, (int, float)) and (int(cons) != dflt or (basis and not basis.startswith('Default'))):
+        o['Consequence (1-5)'] = int(cons); o['Consequence basis'] = basis if basis and not basis.startswith('Default') else 'Set in Asset_Data input'
+    if S(_g(r, 'Responsible')): assets[_ix[t]] = a[:13] + (S(_g(r, 'Responsible')),) + a[14:]
+_cls = {S(r[0]): r for r in MX.get('Asset_Values', [])}
+if _cls:
+    _all = _cls.get('ALL (default)')
+    for a in assets:
+        o = OLDX.setdefault(a[0], {}); c = _cls.get(S(a[5]))
+        for h, k in (('Replacement value (USD)', 2), ('Design life (years)', 3), ('Install year', 4)):
+            if h in _asset_set.get(a[0], set()): continue
+            v = (c[k] if c is not None and c[k] not in (None, '') else None)
+            if v is None and _all is not None and h != 'Replacement value (USD)': v = _all[k] if _all[k] not in (None, '') else None
+            if v is not None: o[h] = v
+    rv('Inputs', 'Asset_Values', f"{sum(1 for r in _cls.values() if r[2] not in (None, ''))} equipment types with a replacement value applied to the register (asset-specific figures in Asset_Data win)")
+for r in MX.get('Statutory', []):
+    t = S(r[0]); nd = D(r[5])
+    if t not in _ix: rv('Inputs', 'Statutory', f'{t} {S(r[1])}: not in the register (add it to the CM Criticality sheet or Asset_Data)'); continue
+    a = assets[_ix[t]]; cur = a[12]
+    nds = nd.strftime('%Y-%m-%d') if nd else cur
+    _lv = LAST_VESSEL.get(t); _last = D(r[4])
+    if _lv and 'external' in S(r[2]).lower() and (_last is None or _lv[0] > _last):   # a newer external inspection in the vessel summaries wins
+        rv('Inputs', 'Statutory', f"{t}: external inspection {_lv[0]:%d-%b-%Y} is newer than the master input ({_last:%d-%b-%Y}" + (f", next due {nd:%d-%b-%Y}" if nd else '') + f"): next due set to {_lv[1]:%d-%b-%Y}. Update Last inspection / Next due in the master Statutory sheet." if _last else f"{t}: next due set to {_lv[1]:%d-%b-%Y} from the vessel summary")
+        nds = _lv[1].strftime('%Y-%m-%d')
+    if cur and nds and cur < nds and t in {S(x[0]) for x in MX['Statutory'] if x is not r}: nds = cur   # several requirements: earliest due wins
+    assets[_ix[t]] = a[:10] + (' '.join(sorted(set(a[10].split()) | {'ST_'})), 'Y', nds) + a[13:]
+for name in ('Commentary', 'Decisions', 'CM_Value', 'Programme_Cost'):
+    if not MX.get(name): continue
+    cols = [c for c, *_ in AI.EXTRA_SCHEMAS[name][2]]; key = AI.EXTRA_SCHEMAS[name][3]
+    merged = {AS._key(list(x) + [None] * (len(cols) - len(x)), cols, key): list(x) for x in OLD.get(name, [])}
+    for x in MX[name]: merged[AS._key(x, cols, key)] = x
+    OLD[name] = list(merged.values())
+for n, v in MX.items(): rv('Inputs', n, f'{len(v)} rows applied from the master input workbook')
 AREA_LIST = sorted({a[3] for a in assets}) + [x for x in ['Acid plant', 'Power plant', 'Mobile fleet', 'Utilities', 'Other'] if x not in {a[3] for a in assets}]
 TYPE_LIST = sorted(t for t in types if t) + [x for x in ['Tank', 'Pressure vessel', 'Piping', 'Structure', 'Boiler', 'Fired equipment', 'Electrical - transformer', 'Electrical - switchgear / MCC', 'Diesel generator', 'Light vehicle', 'Heavy equipment'] if x not in types]
 
@@ -340,6 +463,43 @@ recs = [_enrich(x) for x in recs]
 
 # ---- Events and schedule from the Pronto WO export
 wo = pd.read_excel(SRC, 'WO Data', dtype={'Work Order': str}); wo = wo[wo['Work Order'].notna()].copy()
+def _wo_no(v):
+    v = S(v); return v.zfill(6) if v.isdigit() else v
+wo['Work Order'] = wo['Work Order'].map(_wo_no)
+if PRONTO_FILES:
+    # raw Pronto export(s): same columns as WO Data A:BK; Scope and Task Category use the same rules as the CM workbook formulas
+    try:
+        _rules = pd.read_excel(SRC, 'WO Categories', header=None).iloc[4:45, :3].dropna(subset=[0, 2])
+        _rules = [(S(a).upper(), S(b).upper(), S(c)) for a, b, c in _rules.values.tolist() if S(a)]
+    except Exception:
+        _rules = []
+    def _cat(desc):
+        u = S(desc).upper()
+        for k1, k2, c in _rules:
+            if k1 in u and (not k2 or k2 in u): return c
+        return 'Other'
+    def _scope(r):
+        if S(r.get('Section.1')) == 'LALCM': return 'CM section'
+        if S(r.get('Reference')) == 'Follow Up Condition Monitoring': return 'CM follow-up'
+        u = S(r.get('Work Description')).upper()
+        if any(k in u for k in ('TANK', 'VESSEL', 'PIPE')) and S(r.get('Reference')) in ('Inspection', 'Statutory'): return 'Tank/Vessel/Pipe'
+        return None
+    _px = []
+    for pf in PRONTO_FILES:
+        x = pd.read_excel(pf, dtype={0: str}) if not pf.lower().endswith('.ods') else pd.read_excel(pf, engine='odf')
+        x.columns = [re.sub(r'\s+\.', '.', re.sub(r'\s+', ' ', str(c)).strip()) for c in x.columns]
+        x = x[x['Work Order'].notna()].copy()
+        for c in x.columns:
+            if x[c].dtype == object: x[c] = x[c].map(lambda v: v.strip() if isinstance(v, str) else v)
+        x['Work Order'] = x['Work Order'].map(lambda v: _wo_no(int(float(v))) if S(v).replace('.0', '').isdigit() else _wo_no(v))
+        x['Scope'] = x.apply(_scope, axis=1); x['Task Category'] = x['Work Description'].map(_cat)
+        _px.append(x); rv('Summary', 'Pronto export', f'{os.path.basename(pf)}: {len(x)} work orders, {x["Est. Start Date"].min():%d-%b-%Y} to {x["Est. Start Date"].max():%d-%b-%Y}')
+    _px = pd.concat(_px).drop_duplicates('Work Order', keep='last')
+    _old = wo[~wo['Work Order'].isin(set(_px['Work Order']))]
+    rv('Summary', 'WO Data merge', f'{len(_px)} WOs from the Pronto export + {len(_old)} older WOs kept from the CM workbook WO Data (not in the export)')
+    wo = pd.concat([_old, _px[[c for c in _px.columns if c in wo.columns or c in ('Scope', 'Task Category')]]], ignore_index=True)
+    for c in ('Est. Start Date', 'Actual Finish Date', 'Finish Date', 'Scheduled', 'Required', 'Latest', 'Est. Finish Date'):
+        if c in wo.columns: wo[c] = pd.to_datetime(wo[c], errors='coerce')
 NAME2TAG = {}
 for a in assets: NAME2TAG.setdefault(a[2].upper().strip(), []).append(a[0])
 tagset = set(tags)
@@ -355,6 +515,7 @@ for _, r in wo[wo['Work Type'].isin(['Breakdown', 'Corrective Maintenance']) & (
     t = match(r['Plant Item'])
     if not t: um += 1; continue
     dte = D(r['Actual Finish Date']) or D(r['Est. Start Date'])
+    if dte is None or dte > dt.datetime.now(): continue   # planned / future-dated WOs are not events yet
     dn = r['Actual Down Time']; dn = float(dn) if not pd.isna(dn) else 0
     ev.append((dte.strftime('%Y-%m-%d'), t, 'Failure' if r['Work Type'] == 'Breakdown' else 'Repair', S(r['Work Description']), dn if r['Work Type'] == 'Breakdown' else 0, S(r['Work Order']), ''))
 # ---- Pronto WO export (WO Data) -> Work_Orders input (all work types; merged by WO no. on every import)
@@ -392,7 +553,7 @@ wo_months = sorted({x[0][:7] for x in sch})
 # ---- Pronto work-order summary per month and work type (SMRP metrics); months already stored are kept
 _wo = wo.copy()
 _wo['month'] = pd.to_datetime(_wo['Est. Start Date'], errors='coerce').dt.to_period('M').dt.to_timestamp()
-_wo = _wo[_wo['month'].notna() & (_wo['Status'] != 'Cancelled')]
+_wo = _wo[_wo['month'].notna() & (_wo['Status'] != 'Cancelled') & (_wo['month'] <= pd.Timestamp(dt.date.today().replace(day=1)))]
 WOSUM = []
 for (m_, wt), g in _wo.groupby(['month', 'Work Type']):
     WOSUM.append([m_.to_pydatetime(), S(wt), int(len(g)), int((g['Status'] == 'Complete').sum()), int((g['Status'] == 'In Progress').sum()),
@@ -738,7 +899,7 @@ simple_sheet('Prestart','AHIM Prestart Compliance','Per month and vehicle/machin
 
 _gen = {'Work_Orders': PRONTO_WO}
 if not AS.old_sheet_rows(OUT, 'KPI_Tree', 8): _gen['KPI_Tree'] = [list(x) for x in AI.KPI_TREE]
-AS.write_input_sheets(wb, _gen, OUT, INPUT_FILES, log=lambda n, m: rv('Inputs', n, m))
+AS.write_input_sheets(wb, _gen, OUT, INPUT_FILES, log=lambda n, m: rv('Inputs', n, m), extra_rows=MONTHLY)
 REVIEW.sort(key=lambda x: {'Summary':0,'Method':1,'Not in source':2}.get(x[0],3))
 RVW=wb.create_sheet('Import_Review')
 RVW['A1']='AHIM Import Review'; RVW['A1'].font=font(bold=True,size=14,color=NAVY)

@@ -1,0 +1,54 @@
+AHIM LOCAL UPDATE KIT
+=====================
+This folder is for YOUR COMPUTER ONLY. It holds real Lotus Africa plant data.
+Never upload the "my_data" folder to the public GitHub repository.
+
+FOLDERS
+  inputs\     put the month's source files here
+  my_data\    your real AHIM files (AHIM_Data.xlsx, UT_Register.xlsx, offline dashboard)
+  backups\    automatic copy of AHIM_Data.xlsx before every update
+  tools\      the dashboard code: identical to https://github.com/lusaacjean-debug/ahim-dashboard
+
+ONE-TIME SETUP
+  Install Python from https://www.python.org/downloads/
+  During installation TICK "Add python.exe to PATH".
+
+EVERY MONTH
+  1. Copy into "inputs":
+       - the updated CM Monthly Report (name starting with CM_Monthly_Report, e.g. CM_Monthly_Report_Oct2026.xlsx)
+       - any new vessel & tank inspection summary (name starting with Vessels)
+       - AHIM_Inputs.xlsx (production, maintenance costs, labour hours, RCA, actions, routes,
+         KPI targets): keep ONE file and add the new month's rows to it each month
+       - AHIM_Records*.xlsx: extra records (IR surveys, CM Inspect checklists), new assets and tag aliases
+       - Pronto_WO*.xlsx: the raw Pronto work order export (save as .xlsx); merged with the CM workbook WO Data
+         by WO number, so you no longer need to paste it into the CM workbook
+     Keep only the CURRENT CM workbook in inputs (move old ones out).
+  2. UT findings: when repairs are done, update Pronto WO #, Status, Date closed and
+     Verified by in my_data\UT_Register.xlsx (sheet UT_Findings).
+  3. Close Excel, then double-click RUN_MONTHLY_UPDATE.bat
+  4. Open my_data\AHIM_Data.xlsx:
+       - Import_Review sheet: what was imported and what to check
+       - Commentary sheet: edit the draft for the month, put your name as Author
+       - Register corrections (area, criticality, statutory dates) are kept at the next import
+  5. Present: double-click my_data\AHIM_Dashboard_offline.html (works offline, can be emailed),
+     or open https://lusaacjean-debug.github.io/ahim-dashboard/ and click "Open workbook".
+     If you edited the Commentary after step 3, run the .bat again to refresh the offline dashboard.
+
+WHERE TO CHANGE THINGS
+  Production, costs, labour,
+  RCA, actions, routes, KPIs -> inputs\AHIM_Inputs_Master.xlsx (see its Guide sheet)
+  Inspection findings      -> CM Monthly Report (Data entry); set Record Status Open/Closed there
+  Vessel actions           -> the vessel summary workbook (Action Register: WO, Status, Date Closed)
+  UT findings              -> my_data\UT_Register.xlsx (UT_Findings)
+  Criticality, areas       -> my_data\AHIM_Data.xlsx (Asset_Register)
+  Commentary, decisions,
+  CM value, programme cost -> my_data\AHIM_Data.xlsx (Commentary, Decisions, CM_Value, Programme_Cost)
+  Targets and rules        -> my_data\AHIM_Data.xlsx (Lists)
+
+NEW UT SURVEY REPORTS (PDF)
+  Send the PDFs to Claude to add a new round to UT_Register.xlsx (corrosion rate and
+  remaining life then calculate automatically), or add rows to UT_Readings by hand.
+
+CODE UPDATES
+  If the dashboard code changes, a new "tools" folder is provided: replace this one and
+  upload the same files to GitHub (code and sample data only).
